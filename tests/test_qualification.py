@@ -1,5 +1,8 @@
 import unittest
 import tempfile
+import hashlib
+import json
+from unittest.mock import patch
 from pathlib import Path
 from collegium import Ledger, ed25519, execucao
 from itertools import product
@@ -96,6 +99,59 @@ class StrictPilot(unittest.TestCase):
             self.assertEqual(result["status"],"CONCILIADO")
             self.assertEqual(result["qualificacao_grupos"]["estado"],"UNICIDADE_ARITMETICA_NO_ESCOPO")
             self.assertFalse(result["fechamento_contabil_comprovado"])
+
+class SourceBinding(unittest.TestCase):
+    def files(self, root):
+        ext, raz = root/"e.csv", root/"r.csv"
+        ext.write_text("Data;Historico;Valor\n03/09/2026;PIX;1000,00\n",encoding="utf-8")
+        raz.write_text("Data;Historico;Valor\n03/09/2026;A;600,00\n03/09/2026;B;400,00\n",encoding="utf-8")
+        return ext, raz
+
+    def test_stale_output_directory_refused_without_deletion(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            ext,raz=self.files(root)
+            out=root/"old"
+            out.mkdir()
+            stale=out/"pares.csv"
+            stale.write_bytes(b"previous result")
+            with self.assertRaisesRegex(ValueError,"diretório de saída novo"):
+                piloto.conciliar_arquivos(str(ext),str(raz),str(out),"E",sinal="bancaria",grupos_estritos=True)
+            self.assertEqual(stale.read_bytes(),b"previous result")
+            self.assertFalse((out/"anais.jsonl").exists())
+
+    def test_strict_ledger_rejects_consultative_profile_and_inverse(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            ext,raz=self.files(root)
+            for mode in (False,True):
+                first=root/("first-"+str(mode))
+                ledger=first/"anais.jsonl"
+                piloto.conciliar_arquivos(str(ext),str(raz),str(first),"E",sinal="bancaria",grupos_estritos=mode)
+                before=ledger.read_bytes()
+                with self.assertRaisesRegex(ValueError,"Perfil operacional incompatível"):
+                    piloto.conciliar_arquivos(str(ext),str(raz),str(root/("next-"+str(mode))),"E",
+                                               sinal="bancaria",anais=str(ledger),grupos_estritos=not mode)
+                self.assertEqual(ledger.read_bytes(),before)
+
+    def test_source_hash_is_of_parsed_bytes_not_later_path_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            ext,raz=self.files(root)
+            original=ext.read_bytes()
+            original_hash=hashlib.sha256(original).hexdigest()
+            parse=piloto._carregar_extrato
+            def replace_after_parse(raw, path):
+                result=parse(raw,path)
+                ext.write_bytes(b"changed after import")
+                return result
+            with patch.object(piloto,"_carregar_extrato",side_effect=replace_after_parse):
+                result=piloto.conciliar_arquivos(str(ext),str(raz),str(root/"out"),"E",
+                                                sinal="bancaria",grupos_estritos=True)
+            self.assertEqual(result["extrato_sha256"],original_hash)
+            self.assertNotEqual(result["extrato_sha256"],hashlib.sha256(ext.read_bytes()).hexdigest())
+            saved=json.loads((root/"out"/"resumo.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["extrato_sha256"],original_hash)
 
 if __name__=="__main__":
     unittest.main()

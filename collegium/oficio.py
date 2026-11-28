@@ -38,9 +38,14 @@ class Oficio:
     # canônica é EQUIVALENTE (não muda o significado) e não entra no escore.
     normalizar: Callable[[Any], Any] | None = None
 
+    perfil_operacional: str | None = None
+
     def classe_regimento(self, orcamento_passos: int = 12) -> dict:
-        return {self.classe: {"orcamento_passos": orcamento_passos, "verificador": "oraculo",
-                              "falhas_criticas": list(self.falhas_criticas)}}
+        cfg = {"orcamento_passos": orcamento_passos, "verificador": "oraculo",
+               "falhas_criticas": list(self.falhas_criticas)}
+        if self.perfil_operacional is not None:
+            cfg["perfil_operacional"] = self.perfil_operacional
+        return {self.classe: cfg}
 
 
 def _seguro(of: Oficio, entrada, entrega) -> tuple[bool, list[str]]:

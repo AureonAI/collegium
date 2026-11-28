@@ -150,7 +150,11 @@ def _carregar_extrato(dados: bytes, caminho: str) -> dict:
 
 
 def carregar_razao(caminho: str) -> dict:
-    r = imp.ler_planilha(_ler_bytes(caminho, "razão"), "R")
+    return _carregar_razao(_ler_bytes(caminho, "razão"))
+
+
+def _carregar_razao(dados: bytes) -> dict:
+    r = imp.ler_planilha(dados, "R")
     return _exigir_lancamentos({"itens": r["itens"], "saldo_inicial": r["saldo_inicial"], "saldo_final": r["saldo_final"],
             "formato": f"planilha ({r['encoding']}, separador {r['separador']!r}, colunas {r['mapa']})",
             "ignoradas": r["ignoradas"]}, "razão")
@@ -268,8 +272,22 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
                        humanos: dict[str, str] | None = None, *, grupos_estritos: bool = False) -> dict:
     if sinal not in ("auto", "bancaria", "contabil"):
         raise ValueError("--sinal-razao deve ser auto, bancaria ou contabil")
-    os.makedirs(saida, exist_ok=True)
-    ext, raz = carregar_extrato(extrato), carregar_razao(razao)
+    # Hash the exact bytes parsed, not a later reopening of the source paths.
+    raw_ext, raw_raz = _ler_bytes(extrato, "extrato"), _ler_bytes(razao, "razão")
+    hashes = {"extrato_sha256": hashlib.sha256(raw_ext).hexdigest(),
+              "razao_sha256": hashlib.sha256(raw_raz).hexdigest()}
+    ext = _exigir_lancamentos(_carregar_extrato(raw_ext, extrato), "extrato")
+    raz = _carregar_razao(raw_raz)
+    del raw_ext, raw_raz
+    # A strict run owns a newly created output directory. Never delete or
+    # overwrite an existing directory to hide stale outputs.
+    if grupos_estritos:
+        try:
+            os.makedirs(saida, exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError("Perfil estrito exige diretório de saída novo.") from exc
+    else:
+        os.makedirs(saida, exist_ok=True)
     s = sanidade(ext, raz, sinal)
     params = {"padroes_documento": PADROES + list(padroes_extra or [])}
     itens_r = s.get("razao_itens", raz["itens"])
@@ -277,6 +295,7 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
     entrada = {"extrato": e_can, "razao": r_can}
     if grupos_estritos:
         entrada["politica_grupos"] = "aritmetica-estrita-v1"
+        entrada["fontes_sha256"] = dict(hashes)
     verificador_base = oraculo.fabricar_oraculo(params)
     def verificar_entrega(e, p):
         ok, falhas = verificador_base(e, p)
@@ -288,6 +307,7 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
         return ok, falhas
     of = dataclasses.replace(
         OFICIO, oraculo=verificar_entrega,
+        perfil_operacional="aritmetica-estrita-v1" if grupos_estritos else None,
         operario=lambda e: operarios.honesto_v6(e["extrato"], e["razao"], params),
         residuo=lambda e, p: residuo.pacote_humano(e["extrato"], e["razao"], p, params))
     caminho_anais = anais or os.path.join(saida, "anais.jsonl")
@@ -299,6 +319,7 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
               "avisos": s["avisos"], "convencao": s.get("convencao"), "anais": os.path.abspath(caminho_anais),
               "anais_com_chave": chave_hmac is not None,
               "gerado_em": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    resumo.update(hashes)
     resumo["politica_grupos"] = "aritmetica-estrita-v1" if grupos_estritos else "consultiva-v1"
     if s["bloqueio"]:
         r = execucao.bloquear(of, led, entrada, ente, s["bloqueio"], humanos)
@@ -357,7 +378,9 @@ def resumo_publico(resumo: dict, extrato: str, razao: str) -> dict:
     p = dict(resumo)
     p.pop("extrato", None)
     p.pop("razao", None)
-    p["extrato_sha256"], p["razao_sha256"] = _sha256_arquivo(extrato), _sha256_arquivo(razao)
+    # Only the digests from the actual import may be published.
+    if not all(k in p for k in ("extrato_sha256", "razao_sha256")):
+        raise ValueError("Resumo sem hashes da importação.")
     p["anais"] = os.path.basename(resumo["anais"])
     p["linhas_ignoradas"] = {lado: [{"linha": x.get("linha")} for x in xs]
                              for lado, xs in resumo["linhas_ignoradas"].items()}
