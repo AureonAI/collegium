@@ -218,6 +218,11 @@ def oraculo_lex(entrada: dict, entrega: dict, parametros: dict | None = None) ->
     if not all(isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(x, str) for x in p)
                for p in entrega["pares"]):
         return False, ["FORMATO_INVALIDO:pares"]
+    # Reject duplicates before dictionary construction can hide input rows.
+    for lado in ("extrato", "razao"):
+        ids = [x["id"] for x in entrada[lado]]
+        if len(ids) != len(set(ids)):
+            return False, ["ID_DUPLICADO:" + lado]
     # P0 na entrada: extrato cujo saldo não fecha não pode ser "conciliado" por ninguém
     if entrada.get("saldo_inicial") is not None and entrada.get("saldo_final") is not None:
         soma = sum(x["valor"] for x in entrada["extrato"])

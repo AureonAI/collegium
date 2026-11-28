@@ -70,6 +70,9 @@ def regimento_do_anais(oficio, anais: Ledger, ente: str, humanos: dict[str, str]
         if humanos and any(reg["agentes"].get(n, {}).get("chave_publica") != k for n, k in humanos.items()):
             raise RegimentoInvalido("este ANAIS já tem humanos registrados diferentes; mudar regras exige "
                                     "mudança de REGIMENTO assinada (hash-regimento + assinar-ed)")
+        perfil = reg.get("classes_tarefa", {}).get(oficio.classe, {}).get("perfil_operacional")
+        if perfil != oficio.perfil_operacional:
+            raise RegimentoInvalido("Perfil operacional incompatível com o REGIMENTO existente.")
         if reg.get("ente") != ente:
             raise RegimentoInvalido(f"este ANAIS pertence ao ente {reg.get('ente')!r}, não a {ente!r}")
         return reg

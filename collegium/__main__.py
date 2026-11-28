@@ -105,6 +105,7 @@ def _conciliar(args: list[str]) -> int:
     ap.add_argument("--saida", required=True)
     ap.add_argument("--ente", default="Cliente")
     ap.add_argument("--sinal-razao", default="auto", choices=["auto", "bancaria", "contabil"])
+    ap.add_argument("--grupos-estritos", action="store_true", help="bloqueia entrega com lotes aritmeticamente não qualificados; não certifica fechamento contábil")
     ap.add_argument("--doc", action="append", default=[])
     ap.add_argument("--anais")
     ap.add_argument("--chave")
@@ -120,7 +121,7 @@ def _conciliar(args: list[str]) -> int:
         privada = bytes.fromhex(_ler_texto(a.chave).strip())
     try:
         r = piloto.conciliar_arquivos(a.extrato, a.razao, a.saida, a.ente, a.sinal_razao, a.doc, a.anais,
-                                      _chave("COLLEGIUM_CHAVE"), privada, humanos)
+                                      _chave("COLLEGIUM_CHAVE"), privada, humanos, grupos_estritos=a.grupos_estritos)
     except (imp.ImportacaoInvalida, imp.CNABInvalido, ValueError, KeyError) as e:  # RegimentoInvalido é ValueError
         print(f"ARQUIVO NÃO PÔDE SER LIDO: {e}", file=sys.stderr)
         return 1

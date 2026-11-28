@@ -33,7 +33,7 @@ from collegium import recibo as rc
 from collegium.ledger import Ledger
 
 from . import importadores as imp
-from . import operarios, oraculo, residuo
+from . import operarios, oraculo, residuo, qualificacao
 from .oficio import OFICIO
 
 PADROES = [r"NF\d+", r"BOL\d+", r"PED\d+", r"DUP\d+"]
@@ -150,7 +150,11 @@ def _carregar_extrato(dados: bytes, caminho: str) -> dict:
 
 
 def carregar_razao(caminho: str) -> dict:
-    r = imp.ler_planilha(_ler_bytes(caminho, "razão"), "R")
+    return _carregar_razao(_ler_bytes(caminho, "razão"))
+
+
+def _carregar_razao(dados: bytes) -> dict:
+    r = imp.ler_planilha(dados, "R")
     return _exigir_lancamentos({"itens": r["itens"], "saldo_inicial": r["saldo_inicial"], "saldo_final": r["saldo_final"],
             "formato": f"planilha ({r['encoding']}, separador {r['separador']!r}, colunas {r['mapa']})",
             "ignoradas": r["ignoradas"]}, "razão")
@@ -166,6 +170,10 @@ def _periodo(itens):
 def sanidade(ext: dict, raz: dict, sinal: str) -> dict:
     """Devolve {"bloqueio": motivo|None, "avisos": [...], "convencao": ..., "razao_itens": ...}."""
     avisos: list[str] = list(ext.get("avisos", []))
+    for lado, dados in (("extrato", ext), ("razao", raz)):
+        ids = [x["id"] for x in dados["itens"]]
+        if len(ids) != len(set(ids)):
+            return {"bloqueio": "ID_DUPLICADO:" + lado, "avisos": avisos}
     chave = lambda xs: sorted((x["data"], x["valor"], x.get("desc", "")) for x in xs)  # noqa: E731
     if chave(ext["itens"]) == chave(raz["itens"]):  # R6-15: o mesmo arquivo dos dois lados dava "CONCILIADO"
         return {"bloqueio": "S0 MESMO_CONTEUDO: o extrato e o razão têm exatamente os mesmos lançamentos; "
@@ -261,18 +269,45 @@ def _csv(linhas: list[list], cabecalho: list[str]) -> str:
 def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Cliente", sinal: str = "auto",
                        padroes_extra: list[str] | None = None, anais: str | None = None,
                        chave_hmac: bytes | None = None, chave_privada: bytes | None = None,
-                       humanos: dict[str, str] | None = None) -> dict:
+                       humanos: dict[str, str] | None = None, *, grupos_estritos: bool = False) -> dict:
     if sinal not in ("auto", "bancaria", "contabil"):
         raise ValueError("--sinal-razao deve ser auto, bancaria ou contabil")
-    os.makedirs(saida, exist_ok=True)
-    ext, raz = carregar_extrato(extrato), carregar_razao(razao)
+    # Hash the exact bytes parsed, not a later reopening of the source paths.
+    raw_ext, raw_raz = _ler_bytes(extrato, "extrato"), _ler_bytes(razao, "razão")
+    hashes = {"extrato_sha256": hashlib.sha256(raw_ext).hexdigest(),
+              "razao_sha256": hashlib.sha256(raw_raz).hexdigest()}
+    ext = _exigir_lancamentos(_carregar_extrato(raw_ext, extrato), "extrato")
+    raz = _carregar_razao(raw_raz)
+    del raw_ext, raw_raz
+    # A strict run owns a newly created output directory. Never delete or
+    # overwrite an existing directory to hide stale outputs.
+    if grupos_estritos:
+        try:
+            os.makedirs(saida, exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError("Perfil estrito exige diretório de saída novo.") from exc
+    else:
+        os.makedirs(saida, exist_ok=True)
     s = sanidade(ext, raz, sinal)
     params = {"padroes_documento": PADROES + list(padroes_extra or [])}
     itens_r = s.get("razao_itens", raz["itens"])
     e_can, r_can = _canonizar(ext["itens"], itens_r)
     entrada = {"extrato": e_can, "razao": r_can}
+    if grupos_estritos:
+        entrada["politica_grupos"] = "aritmetica-estrita-v1"
+        entrada["fontes_sha256"] = dict(hashes)
+    verificador_base = oraculo.fabricar_oraculo(params)
+    def verificar_entrega(e, p):
+        ok, falhas = verificador_base(e, p)
+        if not ok or not grupos_estritos:
+            return ok, falhas
+        q = qualificacao.avaliar_grupos(e["extrato"], e["razao"], p.get("grupos", []))
+        if q["estado"] == "REVISAR" or q["estado"] == "REVISAR_ENTRADA":
+            return False, ["GRUPO_NAO_QUALIFICADO:" + q["estado"]]
+        return ok, falhas
     of = dataclasses.replace(
-        OFICIO, oraculo=oraculo.fabricar_oraculo(params),
+        OFICIO, oraculo=verificar_entrega,
+        perfil_operacional="aritmetica-estrita-v1" if grupos_estritos else None,
         operario=lambda e: operarios.honesto_v6(e["extrato"], e["razao"], params),
         residuo=lambda e, p: residuo.pacote_humano(e["extrato"], e["razao"], p, params))
     caminho_anais = anais or os.path.join(saida, "anais.jsonl")
@@ -284,6 +319,8 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
               "avisos": s["avisos"], "convencao": s.get("convencao"), "anais": os.path.abspath(caminho_anais),
               "anais_com_chave": chave_hmac is not None,
               "gerado_em": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    resumo.update(hashes)
+    resumo["politica_grupos"] = "aritmetica-estrita-v1" if grupos_estritos else "consultiva-v1"
     if s["bloqueio"]:
         r = execucao.bloquear(of, led, entrada, ente, s["bloqueio"], humanos)
         resumo.update(status="BLOQUEADO", motivo=s["bloqueio"], tarefa=r["tarefa"], anais_integro=r["anais_integro"])
@@ -297,7 +334,20 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
                       cobertura_extrato=round(casados / max(len(e_can), 1), 4),
                       entrada_sha256=r["entrada_sha256"], entrega_sha256=r["entrega_sha256"],
                       liberacao=r.get("liberacao"), anais_integro=r["anais_integro"])
-        _escrever_tabelas(saida, entrada, prop, r.get("residuo", []))
+        # Independent arithmetic qualification; does not certify economic identity.
+        resumo["qualificacao_grupos"] = qualificacao.avaliar_grupos(e_can, r_can, prop.get("grupos", []))
+        if grupos_estritos and r["estado"] != "ACEITA":
+            resumo.update(status="BLOQUEADO", motivo="Entrega não qualificada; revisão da entrada e nova tarefa necessárias.")
+            # Do not emit candidate tables as approved results.
+        else:
+            _escrever_tabelas(saida, entrada, prop, r.get("residuo", []))
+    # Keep legacy machine status until consumers can migrate. Never infer
+    # financial closure from successful processing or even full pairing.
+    resumo["processamento"] = {"CONCILIADO": "CONCLUIDO", "BLOQUEADO": "BLOQUEADO"}.get(resumo["status"], "ERRO")
+    resumo["correspondencias"] = (
+        ("PARCIAIS" if resumo["pendencias_extrato"] or resumo["pendencias_razao"] else "SEM_PENDENCIAS_IDENTIFICADAS")
+        if resumo["status"] == "CONCILIADO" else "NAO_QUALIFICADAS")
+    resumo["fechamento_contabil_comprovado"] = False
     resumo["humanos"] = sorted(_humanos_registrados(led))  # DEPOIS da execução que os registra
     if chave_privada is not None:
         cab = rc.cabeca(caminho_anais, chave_privada, ente, datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -328,7 +378,9 @@ def resumo_publico(resumo: dict, extrato: str, razao: str) -> dict:
     p = dict(resumo)
     p.pop("extrato", None)
     p.pop("razao", None)
-    p["extrato_sha256"], p["razao_sha256"] = _sha256_arquivo(extrato), _sha256_arquivo(razao)
+    # Only the digests from the actual import may be published.
+    if not all(k in p for k in ("extrato_sha256", "razao_sha256")):
+        raise ValueError("Resumo sem hashes da importação.")
     p["anais"] = os.path.basename(resumo["anais"])
     p["linhas_ignoradas"] = {lado: [{"linha": x.get("linha")} for x in xs]
                              for lado, xs in resumo["linhas_ignoradas"].items()}
@@ -397,6 +449,7 @@ def _quando_br(iso: str) -> str:
 def relatorio_html(resumo: dict, entrada: dict, r: dict) -> str:
     e = html.escape
     st = resumo["status"]
+    selo = "PROCESSAMENTO CONCLUÍDO" if st == "CONCILIADO" else st
     cor = {"CONCILIADO": "ok", "BLOQUEADO": "pend"}.get(st, "mau")
     B = {x["id"]: x for x in entrada["extrato"]}
     R = {x["id"]: x for x in entrada["razao"]}
@@ -461,9 +514,11 @@ li code{{white-space:normal;overflow-wrap:anywhere}}
 tr{{border:1px solid var(--linha);border-radius:6px;margin:0 0 10px;padding:6px 10px}}td{{border:0;padding:2px 0}}
 td::before{{content:attr(data-r);display:block;color:var(--neutro);font-size:.78em}}}}</style></head><body>
 <h1>Conciliação bancária · {e(resumo['ente'])}</h1>
-<p><span class="selo {cor}">{e(st)}</span> extrato <code>{e(resumo['extrato'])}</code> ({e(str(resumo['lancamentos_extrato']))} lançamentos,
+<p><span class="selo {cor}">{e(selo)}</span> extrato <code>{e(resumo['extrato'])}</code> ({e(str(resumo['lancamentos_extrato']))} lançamentos,
 {e(resumo['formato_extrato'])}) × razão <code>{e(resumo['razao'])}</code> ({e(str(resumo['lancamentos_razao']))} lançamentos)</p>
 {corpo}
+<p class="pend">Correspondências: {e(resumo.get('correspondencias', 'NAO_QUALIFICADAS'))}. Fechamento contábil não comprovado. Revisão humana necessária.</p>
+<p>Qualificação aritmética independente dos lotes: {e(str(resumo.get('qualificacao_grupos', {}).get('estado', 'NAO_AVALIADO')))}. Não comprova identidade econômica.</p>
 <h2>Avisos</h2><ul>{avisos}</ul>
 <h2>Linhas do arquivo que não são lançamentos (totais, saldos)</h2><ul>{ign_html}</ul>
 {_como_aprovar(resumo)}
