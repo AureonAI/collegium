@@ -56,6 +56,10 @@ class TestPiloto(Base):
     def test_kit_concilia_sem_par_errado_e_detecta_convencao_contabil(self):
         r = piloto.conciliar_arquivos(EXT, RAZ, os.path.join(self.tmp, "s"), "Empresa Exemplo Ltda")
         self.assertEqual(r["status"], "CONCILIADO")
+        self.assertEqual(r["processamento"], "CONCLUIDO")
+        self.assertEqual(r["correspondencias"], "PARCIAIS")
+        self.assertFalse(r["fechamento_contabil_comprovado"])
+        self.assertIn("qualificacao_grupos", r)
         self.assertEqual(r["convencao"]["usada"], "contabil")
         self.assertTrue(any("CONTÁBIL" in a for a in r["avisos"]))
         self.assertTrue(any("S1" in a for a in r["avisos"]))          # OFX sem saldo inicial: dito, não escondido

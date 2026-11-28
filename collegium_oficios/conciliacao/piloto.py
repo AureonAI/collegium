@@ -33,7 +33,7 @@ from collegium import recibo as rc
 from collegium.ledger import Ledger
 
 from . import importadores as imp
-from . import operarios, oraculo, residuo
+from . import operarios, oraculo, residuo, qualificacao
 from .oficio import OFICIO
 
 PADROES = [r"NF\d+", r"BOL\d+", r"PED\d+", r"DUP\d+"]
@@ -166,6 +166,10 @@ def _periodo(itens):
 def sanidade(ext: dict, raz: dict, sinal: str) -> dict:
     """Devolve {"bloqueio": motivo|None, "avisos": [...], "convencao": ..., "razao_itens": ...}."""
     avisos: list[str] = list(ext.get("avisos", []))
+    for lado, dados in (("extrato", ext), ("razao", raz)):
+        ids = [x["id"] for x in dados["itens"]]
+        if len(ids) != len(set(ids)):
+            return {"bloqueio": "ID_DUPLICADO:" + lado, "avisos": avisos}
     chave = lambda xs: sorted((x["data"], x["valor"], x.get("desc", "")) for x in xs)  # noqa: E731
     if chave(ext["itens"]) == chave(raz["itens"]):  # R6-15: o mesmo arquivo dos dois lados dava "CONCILIADO"
         return {"bloqueio": "S0 MESMO_CONTEUDO: o extrato e o razão têm exatamente os mesmos lançamentos; "
@@ -297,7 +301,16 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
                       cobertura_extrato=round(casados / max(len(e_can), 1), 4),
                       entrada_sha256=r["entrada_sha256"], entrega_sha256=r["entrega_sha256"],
                       liberacao=r.get("liberacao"), anais_integro=r["anais_integro"])
+        # Independent arithmetic qualification; does not certify economic identity.
+        resumo["qualificacao_grupos"] = qualificacao.avaliar_grupos(e_can, r_can, prop.get("grupos", []))
         _escrever_tabelas(saida, entrada, prop, r.get("residuo", []))
+    # Keep legacy machine status until consumers can migrate. Never infer
+    # financial closure from successful processing or even full pairing.
+    resumo["processamento"] = {"CONCILIADO": "CONCLUIDO", "BLOQUEADO": "BLOQUEADO"}.get(resumo["status"], "ERRO")
+    resumo["correspondencias"] = (
+        ("PARCIAIS" if resumo["pendencias_extrato"] or resumo["pendencias_razao"] else "SEM_PENDENCIAS_IDENTIFICADAS")
+        if resumo["status"] == "CONCILIADO" else "NAO_QUALIFICADAS")
+    resumo["fechamento_contabil_comprovado"] = False
     resumo["humanos"] = sorted(_humanos_registrados(led))  # DEPOIS da execução que os registra
     if chave_privada is not None:
         cab = rc.cabeca(caminho_anais, chave_privada, ente, datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -397,6 +410,7 @@ def _quando_br(iso: str) -> str:
 def relatorio_html(resumo: dict, entrada: dict, r: dict) -> str:
     e = html.escape
     st = resumo["status"]
+    selo = "PROCESSAMENTO CONCLUÍDO" if st == "CONCILIADO" else st
     cor = {"CONCILIADO": "ok", "BLOQUEADO": "pend"}.get(st, "mau")
     B = {x["id"]: x for x in entrada["extrato"]}
     R = {x["id"]: x for x in entrada["razao"]}
@@ -461,9 +475,11 @@ li code{{white-space:normal;overflow-wrap:anywhere}}
 tr{{border:1px solid var(--linha);border-radius:6px;margin:0 0 10px;padding:6px 10px}}td{{border:0;padding:2px 0}}
 td::before{{content:attr(data-r);display:block;color:var(--neutro);font-size:.78em}}}}</style></head><body>
 <h1>Conciliação bancária · {e(resumo['ente'])}</h1>
-<p><span class="selo {cor}">{e(st)}</span> extrato <code>{e(resumo['extrato'])}</code> ({e(str(resumo['lancamentos_extrato']))} lançamentos,
+<p><span class="selo {cor}">{e(selo)}</span> extrato <code>{e(resumo['extrato'])}</code> ({e(str(resumo['lancamentos_extrato']))} lançamentos,
 {e(resumo['formato_extrato'])}) × razão <code>{e(resumo['razao'])}</code> ({e(str(resumo['lancamentos_razao']))} lançamentos)</p>
 {corpo}
+<p class="pend">Correspondências: {e(resumo.get('correspondencias', 'NAO_QUALIFICADAS'))}. Fechamento contábil não comprovado. Revisão humana necessária.</p>
+<p>Qualificação aritmética independente dos lotes: {e(str(resumo.get('qualificacao_grupos', {}).get('estado', 'NAO_AVALIADO')))}. Não comprova identidade econômica.</p>
 <h2>Avisos</h2><ul>{avisos}</ul>
 <h2>Linhas do arquivo que não são lançamentos (totais, saldos)</h2><ul>{ign_html}</ul>
 {_como_aprovar(resumo)}
