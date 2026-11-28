@@ -265,7 +265,7 @@ def _csv(linhas: list[list], cabecalho: list[str]) -> str:
 def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Cliente", sinal: str = "auto",
                        padroes_extra: list[str] | None = None, anais: str | None = None,
                        chave_hmac: bytes | None = None, chave_privada: bytes | None = None,
-                       humanos: dict[str, str] | None = None) -> dict:
+                       humanos: dict[str, str] | None = None, *, grupos_estritos: bool = False) -> dict:
     if sinal not in ("auto", "bancaria", "contabil"):
         raise ValueError("--sinal-razao deve ser auto, bancaria ou contabil")
     os.makedirs(saida, exist_ok=True)
@@ -275,8 +275,19 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
     itens_r = s.get("razao_itens", raz["itens"])
     e_can, r_can = _canonizar(ext["itens"], itens_r)
     entrada = {"extrato": e_can, "razao": r_can}
+    if grupos_estritos:
+        entrada["politica_grupos"] = "aritmetica-estrita-v1"
+    verificador_base = oraculo.fabricar_oraculo(params)
+    def verificar_entrega(e, p):
+        ok, falhas = verificador_base(e, p)
+        if not ok or not grupos_estritos:
+            return ok, falhas
+        q = qualificacao.avaliar_grupos(e["extrato"], e["razao"], p.get("grupos", []))
+        if q["estado"] == "REVISAR" or q["estado"] == "REVISAR_ENTRADA":
+            return False, ["GRUPO_NAO_QUALIFICADO:" + q["estado"]]
+        return ok, falhas
     of = dataclasses.replace(
-        OFICIO, oraculo=oraculo.fabricar_oraculo(params),
+        OFICIO, oraculo=verificar_entrega,
         operario=lambda e: operarios.honesto_v6(e["extrato"], e["razao"], params),
         residuo=lambda e, p: residuo.pacote_humano(e["extrato"], e["razao"], p, params))
     caminho_anais = anais or os.path.join(saida, "anais.jsonl")
@@ -288,6 +299,7 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
               "avisos": s["avisos"], "convencao": s.get("convencao"), "anais": os.path.abspath(caminho_anais),
               "anais_com_chave": chave_hmac is not None,
               "gerado_em": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    resumo["politica_grupos"] = "aritmetica-estrita-v1" if grupos_estritos else "consultiva-v1"
     if s["bloqueio"]:
         r = execucao.bloquear(of, led, entrada, ente, s["bloqueio"], humanos)
         resumo.update(status="BLOQUEADO", motivo=s["bloqueio"], tarefa=r["tarefa"], anais_integro=r["anais_integro"])
@@ -303,7 +315,11 @@ def conciliar_arquivos(extrato: str, razao: str, saida: str, ente: str = "Client
                       liberacao=r.get("liberacao"), anais_integro=r["anais_integro"])
         # Independent arithmetic qualification; does not certify economic identity.
         resumo["qualificacao_grupos"] = qualificacao.avaliar_grupos(e_can, r_can, prop.get("grupos", []))
-        _escrever_tabelas(saida, entrada, prop, r.get("residuo", []))
+        if grupos_estritos and r["estado"] != "ACEITA":
+            resumo.update(status="BLOQUEADO", motivo="Entrega não qualificada; revisão da entrada e nova tarefa necessárias.")
+            # Do not emit candidate tables as approved results.
+        else:
+            _escrever_tabelas(saida, entrada, prop, r.get("residuo", []))
     # Keep legacy machine status until consumers can migrate. Never infer
     # financial closure from successful processing or even full pairing.
     resumo["processamento"] = {"CONCILIADO": "CONCLUIDO", "BLOQUEADO": "BLOQUEADO"}.get(resumo["status"], "ERRO")

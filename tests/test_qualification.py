@@ -1,4 +1,7 @@
 import unittest
+import tempfile
+from pathlib import Path
+from collegium import Ledger, ed25519, execucao
 from itertools import product
 from collegium_oficios.conciliacao import oraculo, operarios, qualificacao, piloto
 
@@ -57,6 +60,42 @@ class Qualification(unittest.TestCase):
         self.assertEqual(proposal["pares"],[["B0","R0"]])
         self.assertTrue(oraculo.oraculo_lex({"extrato":b,"razao":r},proposal)[0])
         self.assertEqual(qualificacao.avaliar_grupos(b,r,[])["estado"],"SEM_GRUPOS")
+
+class StrictPilot(unittest.TestCase):
+    def test_signed_approval_after_restart_cannot_release_rejected_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            ext=root/"e.csv"; raz=root/"r.csv"
+            ext.write_text("Data;Historico;Valor\n03/09/2026;PIX;1000,00\n", encoding="utf-8")
+            raz.write_text("Data;Historico;Valor\n"+"".join(
+                f"03/09/2026;Item {i};{v},00\n" for i,v in enumerate([600,400,200,300,500])), encoding="utf-8")
+            sk=ed25519.gerar_privada()
+            humans={"ana":ed25519.publica(sk).hex()}
+            a=piloto.conciliar_arquivos(str(ext),str(raz),str(root/"legacy"),"E",sinal="bancaria",humanos=humans)
+            self.assertEqual(a["status"],"CONCILIADO")
+            self.assertEqual(a["qualificacao_grupos"]["estado"],"REVISAR")
+            b=piloto.conciliar_arquivos(str(ext),str(raz),str(root/"strict"),"E",sinal="bancaria",
+                                        humanos=humans,grupos_estritos=True)
+            self.assertEqual(b["status"],"BLOQUEADO")
+            self.assertEqual(b["politica_grupos"],"aritmetica-estrita-v1")
+            self.assertNotEqual(a["tarefa"],b["tarefa"])
+            self.assertFalse((root/"strict"/"pares.csv").exists())
+            self.assertFalse((root/"strict"/"pendencias.csv").exists())
+            result=execucao.aprovar(piloto.OFICIO,Ledger(str(root/"strict"/"anais.jsonl")),b["tarefa"],"ana",sk)
+            self.assertFalse(result["permitido"])
+            self.assertEqual(result["estado"],"REJEITADA")
+            self.assertEqual(result["codigo"],"ESTADO_INVALIDO")
+
+    def test_unique_group_is_not_blocked_by_strict_policy(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            ext=root/"e.csv"; raz=root/"r.csv"
+            ext.write_text("Data;Historico;Valor\n03/09/2026;PIX;1000,00\n",encoding="utf-8")
+            raz.write_text("Data;Historico;Valor\n03/09/2026;A;600,00\n03/09/2026;B;400,00\n",encoding="utf-8")
+            result=piloto.conciliar_arquivos(str(ext),str(raz),str(root/"strict"),"E",sinal="bancaria",grupos_estritos=True)
+            self.assertEqual(result["status"],"CONCILIADO")
+            self.assertEqual(result["qualificacao_grupos"]["estado"],"UNICIDADE_ARITMETICA_NO_ESCOPO")
+            self.assertFalse(result["fechamento_contabil_comprovado"])
 
 if __name__=="__main__":
     unittest.main()
